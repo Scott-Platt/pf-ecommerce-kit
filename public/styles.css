@@ -479,7 +479,7 @@ legend { font-weight: 600; padding: 0; margin-bottom: 9px; color: var(--main); }
   padding: 8px 12px; border-radius: var(--r); font-size: 14px;
 }
 .code-msg { font-size: 13.5px; color: #b91c1c; font-weight: 500; }
-.code-msg.info { color: #92400e; }
+.code-msg.warn { color: #92400e; }
 
 .form { display: grid; gap: 28px; }
 .form section { display: grid; gap: 14px; }

@@ -981,7 +981,7 @@ const App = (() => {
     let codeMsg = '';
     if (inCart && state.code) {
       if (state.deal && t.shortC > 0) {
-        codeMsg = `<p class="code-msg info" role="status">Add ${moneyC(t.shortC)} more to use <strong>${esc(state.deal.Code)}</strong> (minimum ${moneyC(t.minC)}).</p>`;
+        codeMsg = `<p class="code-msg warn" role="status">Add ${moneyC(t.shortC)} more to use <strong>${esc(state.deal.Code)}</strong> (minimum ${moneyC(t.minC)}).</p>`;
       } else if (!state.deal) {
         codeMsg = '<p class="code-msg" role="alert">That discount code is not valid.</p>';
       }
