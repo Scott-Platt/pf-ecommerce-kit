@@ -505,7 +505,20 @@ legend { font-weight: 600; padding: 0; margin-bottom: 9px; color: var(--main); }
   background: var(--soft); border: 1px solid var(--line);
   border-radius: var(--r); padding: 20px; display: grid; gap: 14px;
 }
+.pay-card-split {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; align-items: center;
+}
+.qr-box {
+  background: #fff; border: 1px solid var(--line); border-radius: var(--r);
+  padding: 10px; display: grid; gap: 6px; justify-items: center; width: 146px;
+}
+.qr-svg { width: 124px; height: 124px; display: block; }
+.qr-box small { font-size: 11.5px; color: var(--mute); text-align: center; line-height: 1.2; }
 .copy-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+@media (max-width: 600px) {
+  .pay-card-split { grid-template-columns: minmax(0, 1fr); }
+  .qr-box { justify-self: start; }
+}
 
 .empty { padding-block: 48px 80px; display: grid; gap: 16px; justify-items: start; }
 

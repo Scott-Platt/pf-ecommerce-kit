@@ -880,6 +880,9 @@ const App = (() => {
         : '';
       const cardUrl = web(set['Card payment link']);
 
+      const venmoQr = venmoUrl && window.QR ? window.QR.svg(venmoUrl, `Venmo QR code for ${money(o.total)}`) : '';
+      const cardQr = cardUrl && window.QR ? window.QR.svg(cardUrl, `Card checkout QR code for ${money(o.total)}`) : '';
+
       return `<div class="wrap">
         <div class="done">
           <h1>Thanks, ${esc(o.customer['First name'])}. Your order is reserved.</h1>
@@ -900,18 +903,28 @@ const App = (() => {
           <div class="pay-card">
             <h2>${o.order['Payment method'] === 'Venmo' ? 'Pay with Venmo' : o.order['Payment method'] === 'Card' ? 'Pay by Card' : 'Bring cash at pickup'}</h2>
             ${o.order['Payment method'] === 'Venmo' ? `
-              <p>Send <strong>${money(o.total)}</strong>${set['Venmo name'] ? ` to <strong>${esc(set['Venmo name'])}</strong>` : ''} and include <strong>${esc(o.order['Order ID'])}</strong> in the note.</p>
-              <div class="copy-row">
-                ${venmoUrl ? `<a class="btn sm" href="${esc(venmoUrl)}" target="_blank" rel="noopener noreferrer">Open Venmo (${money(o.total)})</a>` : ''}
-                ${set['Venmo name'] ? `<button type="button" class="btn ghost sm" data-copy="${esc(set['Venmo name'])}">Copy handle</button>` : ''}
-                <button type="button" class="btn ghost sm" data-copy="${esc(o.order['Order ID'])}">Copy order #</button>
-                <button type="button" class="btn ghost sm" data-copy="${esc(o.total.toFixed(2))}">Copy amount</button>
+              <div class="${venmoQr ? 'pay-card-split' : ''}">
+                <div style="display:grid;gap:12px">
+                  <p>Send <strong>${money(o.total)}</strong>${set['Venmo name'] ? ` to <strong>${esc(set['Venmo name'])}</strong>` : ''} and include <strong>${esc(o.order['Order ID'])}</strong> in the note.</p>
+                  <div class="copy-row">
+                    ${venmoUrl ? `<a class="btn sm" href="${esc(venmoUrl)}" target="_blank" rel="noopener noreferrer">Open Venmo (${money(o.total)})</a>` : ''}
+                    ${set['Venmo name'] ? `<button type="button" class="btn ghost sm" data-copy="${esc(set['Venmo name'])}">Copy handle</button>` : ''}
+                    <button type="button" class="btn ghost sm" data-copy="${esc(o.order['Order ID'])}">Copy order #</button>
+                    <button type="button" class="btn ghost sm" data-copy="${esc(o.total.toFixed(2))}">Copy amount</button>
+                  </div>
+                </div>
+                ${venmoQr ? `<div class="qr-box">${venmoQr}<small>Scan on phone to pay with Venmo</small></div>` : ''}
               </div>
             ` : o.order['Payment method'] === 'Card' ? `
-              <p>Complete your card payment of <strong>${money(o.total)}</strong> using our secure payment link. Reference <strong>${esc(o.order['Order ID'])}</strong> if prompted.</p>
-              <div class="copy-row">
-                ${cardUrl ? `<a class="btn sm" href="${cardUrl}" target="_blank" rel="noopener noreferrer">Pay ${money(o.total)} by Card</a>` : ''}
-                <button type="button" class="btn ghost sm" data-copy="${esc(o.order['Order ID'])}">Copy order #</button>
+              <div class="${cardQr ? 'pay-card-split' : ''}">
+                <div style="display:grid;gap:12px">
+                  <p>Complete your card payment of <strong>${money(o.total)}</strong> using our secure payment link. Reference <strong>${esc(o.order['Order ID'])}</strong> if prompted.</p>
+                  <div class="copy-row">
+                    ${cardUrl ? `<a class="btn sm" href="${cardUrl}" target="_blank" rel="noopener noreferrer">Pay ${money(o.total)} by Card</a>` : ''}
+                    <button type="button" class="btn ghost sm" data-copy="${esc(o.order['Order ID'])}">Copy order #</button>
+                  </div>
+                </div>
+                ${cardQr ? `<div class="qr-box">${cardQr}<small>Scan to pay by card</small></div>` : ''}
               </div>
             ` : `
               <p>Bring <strong>${money(o.total)}</strong> in cash when you pick up your order. Reference order <strong>${esc(o.order['Order ID'])}</strong>.</p>
