@@ -1,0 +1,842 @@
+/**
+ * Connects a store website to this Google Sheet. Version 4 (P & F Technology Enhanced).
+ * Shoppers see only allowlisted Settings, Categories, Products and Stock fields.
+ * Costs, customers, orders and discount codes are never sent to the website.
+ *
+ * Key v4 improvements:
+ * - Integer-cent arithmetic matching the storefront (prevents 1-cent rounding mismatches)
+ * - Batched row writes via setValues() (~10x faster under LockService)
+ * - Orders written before Order Items with rollback guard (prevents orphaned stock holds)
+ * - Formula-injection protection for =, +, -, @ via leading apostrophe (preserves @handles & +1 phones)
+ * - Parses both native Date cells and plain-text date strings in Discounts Starts/Ends
+ * - Rate limiting on discount code checks
+ * - Sends store timezone 'today' date so checkout date validation never mismatches across timezones
+ * - Optional 'Accept card online?' + 'Card payment link' (Stripe/Square) support
+ */
+
+const PUBLIC_SETTINGS = [
+  'Store name', 'Tagline', 'Logo link', 'Contact email', 'Contact phone',
+  'Instagram link', 'Facebook link', 'Theme', 'Main color', 'Accent color',
+  'Background color', 'Text color', 'Button shape', 'Announcement bar',
+  'Banner heading', 'Banner text', 'Banner button', 'Banner button goes to',
+  'Banner photo link', 'Best sellers heading', 'About text', 'Return policy',
+  'Pickup address', 'Pickup hours', 'Pickup instructions', 'Venmo name',
+  'Accept Venmo?', 'Accept cash at pickup?', 'Accept card online?',
+  'Card payment link', 'Hold unpaid orders (days)', 'Sales tax rate'
+];
+const PUBLIC_PRODUCT = [
+  'Product ID', 'Name', 'Category', 'Condition', 'Brand', 'Description',
+  'Price', 'Sale price', 'Badge', 'Best seller?', 'Show on site?',
+  'Photo 1', 'Photo 2', 'Photo 3', 'Photo 4', 'Extra details', 'Date added'
+];
+const PUBLIC_STOCK = ['SKU', 'Product ID', 'Size', 'Color', 'Color code', 'Color photo', 'Available'];
+const PUBLIC_CATEGORY = ['Category', 'Menu order', 'Show in menu?', 'Show on home page?', 'Tile photo', 'Description'];
+
+// ---------- Menu in the sheet ----------
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Store')
+    .addItem('Scan barcodes', 'showScanner')
+    .addItem('Print barcode labels', 'showLabels')
+    .addSeparator()
+    .addItem('Set up photo folder', 'setUpPhotoFolder')
+    .addItem('Check for problems', 'checkStore')
+    .addItem('Show connection link', 'showConnection')
+    .addToUi();
+}
+
+// Fills in the paid date when an order is marked Paid.
+function onEdit(e) {
+  if (!e || !e.range) return;
+  const sheet = e.range.getSheet();
+  if (sheet.getName() !== 'Orders' || e.value !== 'Paid') return;
+  const heads = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  if (heads[e.range.getColumn() - 1] !== 'Payment status') return;
+  const col = heads.indexOf('Paid date') + 1;
+  if (col < 1) return;
+  const cell = sheet.getRange(e.range.getRow(), col);
+  if (!cell.getValue()) cell.setValue(today_());
+}
+
+// Each store uses the folder linked in its own Settings tab.
+function folderId_() {
+  const m = String(settings_()['Photo folder link'] || '').match(/\/folders\/([\w-]{10,})|[?&]id=([\w-]{10,})/);
+  return m ? m[1] || m[2] : '';
+}
+
+function setUpPhotoFolder() {
+  const ui = SpreadsheetApp.getUi(), name = (settings_()['Store name'] || 'Store') + ' photos';
+  let folder = null;
+  if (folderId_()) {
+    try { folder = DriveApp.getFolderById(folderId_()); } catch (err) { folder = null; }
+    if (folder) {
+      const answer = ui.alert(
+        'Use this folder?',
+        'Settings already links to the folder "' + folder.getName() + '".\n\nChoose Yes to keep it. Choose No to make a new folder for this store, for example if you copied this file from another store.',
+        ui.ButtonSet.YES_NO_CANCEL
+      );
+      if (answer === ui.Button.NO) folder = null;
+      else if (answer !== ui.Button.YES) return;
+    }
+  }
+  if (!folder) {
+    const parents = DriveApp.getFileById(book_().getId()).getParents();
+    const place = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+    try { folder = place.createFolder(name); } catch (err) { folder = DriveApp.createFolder(name); }
+    folder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    setSetting_('Photo folder link', folder.getUrl());
+  }
+  ui.alert(
+    'Photo folder ready',
+    'This store uses the folder "' + folder.getName() + '". Its link is in the Settings tab. To use a different folder, paste that link there.\n\nKeep only product photos in it, because shoppers can view them.\n\nName each photo after its Product ID:\n\nP-001.jpg  (main photo)\nP-001-2.jpg  (second photo)\nP-001 White.jpg  (photo for the color White)\n\nlogo.png and banner.jpg set the logo and banner. A photo named after a category becomes its tile.',
+    ui.ButtonSet.OK
+  );
+}
+
+function checkStore() {
+  const ui = SpreadsheetApp.getUi(), s = storeData_(true), found = [], set = s.settings;
+  if (!s.products.length) found.push('No products are set to show on the site.');
+  if (!s.categories.length) found.push('Add at least one row on the Categories tab.');
+  table_('Products').rows.forEach(r => {
+    if (!r['Show on site?']) found.push(r['Product ID'] + ': choose Yes or No under Show on site. It is hidden for now.');
+  });
+  s.categories.forEach(c => {
+    if (!c['Show in menu?']) found.push('Category ' + c['Category'] + ': choose Yes or No under Show in menu.');
+  });
+  if (set['Accept Venmo?'] === 'Yes' && !set['Venmo name']) found.push('Settings: add a Venmo name.');
+  if (set['Accept card online?'] === 'Yes' && !/^https:\/\//i.test(String(set['Card payment link'] || ''))) {
+    found.push('Settings: Card payment link should start with https:// (Stripe or Square link).');
+  }
+  if (set['Accept Venmo?'] !== 'Yes' && set['Accept cash at pickup?'] !== 'Yes' && set['Accept card online?'] !== 'Yes') {
+    found.push('Settings: enable at least one payment method (Venmo, Cash at pickup, or Card online).');
+  }
+  ['Contact email', 'Pickup address', 'Pickup hours'].forEach(k => {
+    if (!set[k]) found.push('Settings: ' + k + ' is empty.');
+  });
+  if (folderId_()) {
+    try { DriveApp.getFolderById(folderId_()).getName(); }
+    catch (err) { found.push('Settings: the photo folder link does not open. Run Store > Set up photo folder.'); }
+  }
+  const cats = s.categories.map(c => c['Category']), ids = {}, skus = {};
+  s.products.forEach(p => {
+    const id = p['Product ID'];
+    if (ids[id]) found.push(id + ': this Product ID is used more than once.');
+    ids[id] = true;
+    if (!(p['Price'] > 0)) found.push(id + ': add a price.');
+    if (p['Sale price'] && Number(p['Sale price']) >= Number(p['Price'])) {
+      found.push(id + ': Sale price should be lower than regular Price.');
+    }
+    if (cats.indexOf(p['Category']) < 0) found.push(id + ': pick a category from the Categories tab.');
+    const rows = s.stock.filter(k => k['Product ID'] === id);
+    if (!rows.length) found.push(id + ': add a Stock row, or it will show as sold out.');
+    if (!p['Photo 1'] && !rows.some(k => k['Color photo'])) found.push(id + ': no photo yet.');
+  });
+  const codes = {};
+  table_('Stock').rows.forEach(k => {
+    const b = String(k['Barcode'] || '').trim();
+    if (b && codes[b]) found.push('Barcode ' + b + ' is on ' + codes[b] + ' and ' + k['SKU'] + '. The scan panel will ask which one you mean.');
+    codes[b] = k['SKU'];
+  });
+  s.stock.forEach(k => {
+    if (skus[k['SKU']]) found.push(k['SKU'] + ': this SKU is used more than once.');
+    skus[k['SKU']] = true;
+  });
+  ui.alert(
+    found.length ? 'Things to fix' : 'All good',
+    found.length ? found.slice(0, 25).join('\n') + (found.length > 25 ? '\n...and ' + (found.length - 25) + ' more' : '') : 'No problems found.',
+    ui.ButtonSet.OK
+  );
+}
+
+function showConnection() {
+  const ui = SpreadsheetApp.getUi(), url = ScriptApp.getService().getUrl() || '';
+  ui.alert(
+    'Connection link',
+    /\/exec$/.test(url)
+      ? 'Paste this into public/config.js:\n\n' + url
+      : 'Not connected yet. Go to Extensions > Apps Script, then choose Deploy > New deployment > Web app. Copy the Web app URL it gives you, which ends in /exec.',
+    ui.ButtonSet.OK
+  );
+}
+
+// ---------- Barcodes (staff only) ----------
+
+function showScanner() {
+  const ui = SpreadsheetApp.getUi(), token = Utilities.getUuid();
+  CacheService.getScriptCache().put('staff' + token, 'yes', 21600);
+  ui.showSidebar(HtmlService.createHtmlOutput(SCANNER.join('\n').replace('/*TOKEN*/', token)).setTitle('Scan barcodes'));
+}
+
+function staff_(token) {
+  if (!/^[\w-]{20,}$/.test(String(token)) || CacheService.getScriptCache().get('staff' + token) !== 'yes') {
+    throw new Error('Please open Store > Scan barcodes again.');
+  }
+}
+
+function locked_(work) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return {problem: 'The sheet is busy. Please try again.'};
+  try { SpreadsheetApp.flush(); const out = work(); SpreadsheetApp.flush(); return out; }
+  finally { lock.releaseLock(); }
+}
+
+function shelf_(sku, available, orders, lines) {
+  const waiting = {};
+  orders.rows.forEach(o => {
+    if (o['Order status'] === 'New' || o['Order status'] === 'Ready for pickup') waiting[o['Order ID']] = true;
+  });
+  return available + lines.rows.reduce((n, l) => n + (key_(l['SKU']) === key_(sku) && waiting[l['Order ID']] ? Number(l['Qty']) || 0 : 0), 0);
+}
+
+function staffFind(token, code) {
+  staff_(token);
+  code = String(code || '').trim().toLowerCase();
+  if (!code) return [];
+  const stock = table_('Stock').rows;
+  const hit = stock.filter(k => String(k['SKU']).toLowerCase() === code);
+  const rows = hit.length ? hit : stock.filter(k => String(k['Barcode'] || '').trim().toLowerCase() === code);
+  if (!rows.length) return [];
+  const products = table_('Products').rows, orders = table_('Orders'), lines = table_('Order Items');
+  return rows.map(k => {
+    const p = products.find(x => key_(x['Product ID']) === key_(k['Product ID'])) || {};
+    const sku = String(k['SKU']), available = Number(k['Available']) || 0;
+    const sale = Number(p['Sale price']) || 0, reg = Number(p['Price']) || 0;
+    const price = sale > 0 && sale < reg ? sale : reg;
+    return {
+      sku: sku, codes: [code, sku.toLowerCase()], name: String(p['Name'] || 'Unknown product'),
+      color: String(k['Color']), size: String(k['Size']), location: String(k['Location'] || ''),
+      price: price, available: available, shelf: shelf_(sku, available, orders, lines)
+    };
+  });
+}
+
+function staffItems_(items) {
+  const t = table_('Stock'), out = {};
+  (Array.isArray(items) ? items : []).forEach(i => {
+    const sku = String(i.sku), qty = Number(i.qty), at = t.rows.findIndex(k => String(k['SKU']) === sku);
+    if (at < 0) throw new Error('This item is no longer on the Stock tab: ' + sku);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 10000) throw new Error('Please check the amount for ' + sku);
+    out['x' + sku] = {sku: sku, qty: (out['x' + sku] ? out['x' + sku].qty : 0) + qty, row: t.rows[at]};
+  });
+  const list = Object.keys(out).map(k => out[k]);
+  if (!list.length) throw new Error('Scan an item first.');
+  return {table: t, list: list};
+}
+
+function setStock_(t, row, column, value) {
+  const ids = t.sheet.getRange(1, 1, t.used, 1).getValues();
+  t.sheet.getRange(ids.findIndex(r => String(r[0]) === String(row['SKU'])) + 1, t.heads.indexOf(column) + 1).setValue(value);
+}
+
+function staffReceive(token, items) {
+  staff_(token);
+  return locked_(() => {
+    const s = staffItems_(items);
+    s.list.forEach(i => setStock_(s.table, i.row, 'Qty received', (Number(i.row['Qty received']) || 0) + i.qty));
+    return {done: 'Added ' + s.list.reduce((n, i) => n + i.qty, 0) + ' to stock. If you paid for them, add a row in Money Log.'};
+  });
+}
+
+function staffCount(token, items) {
+  staff_(token);
+  return locked_(() => {
+    const s = staffItems_(items), orders = table_('Orders'), lines = table_('Order Items'), changes = [];
+    s.list.forEach(i => {
+      const off = i.qty - shelf_(i.sku, Number(i.row['Available']) || 0, orders, lines);
+      if (off) {
+        setStock_(s.table, i.row, 'Adjustment', (Number(i.row['Adjustment']) || 0) + off);
+        changes.push(i.sku + ' ' + (off > 0 ? '+' : '') + off);
+      }
+    });
+    return {done: changes.length ? 'Count saved. Corrected: ' + changes.join(', ') + '.' : 'Count saved. Everything matched.'};
+  });
+}
+
+function staffSell(token, items, pay, code) {
+  staff_(token);
+  if (pay !== 'Cash' && pay !== 'Venmo') return {problem: 'Choose Cash or Venmo.'};
+  return locked_(() => {
+    const s = staffItems_(items), products = table_('Products').rows, set = settings_(), lines = [];
+    for (const i of s.list) {
+      const p = products.find(x => key_(x['Product ID']) === key_(i.row['Product ID']));
+      if (!p) return {problem: 'No product found for ' + i.sku + '.'};
+      if ((Number(i.row['Available']) || 0) < i.qty) return {problem: 'Only ' + (Number(i.row['Available']) || 0) + ' available: ' + i.sku};
+      const sale = Number(p['Sale price']) || 0, reg = Number(p['Price']) || 0;
+      lines.push({sku: i.sku, qty: i.qty, price: sale > 0 && sale < reg ? sale : reg});
+    }
+    const t = totals_(lines, code, set);
+    if (String(code || '').trim() && !t.code) return {problem: 'That discount code does not work for this sale.'};
+    const people = table_('Customers');
+    if (!people.rows.some(c => c['Customer ID'] === 'WALK-IN')) {
+      add_(people, [{'Customer ID': 'WALK-IN', 'First name': 'Walk-in', 'Last name': 'customer', 'Date added': today_(), 'OK to email?': 'No'}]);
+    }
+    const id = saveOrder_(
+      lines,
+      {'Order date': today_(), 'Customer ID': 'WALK-IN', 'Order status': 'Picked up', 'Payment method': pay, 'Payment status': 'Paid', 'Paid date': today_(), 'Pickup date': today_()},
+      t
+    );
+    return {done: 'Sale ' + id + ' saved. Collect $' + t.total.toFixed(2) + ' by ' + pay + '.'};
+  });
+}
+
+function showLabels() {
+  const ui = SpreadsheetApp.getUi(), sheet = book_().getActiveSheet(), t = table_('Stock'), products = table_('Products').rows;
+  let rows = t.rows.filter(k => Number(k['Available']) > 0);
+  if (sheet.getName() === 'Stock') {
+    const range = sheet.getActiveRange(), top = range.getRow(), end = top + range.getNumRows() - 1;
+    const ids = sheet.getRange(1, 1, t.used, 1).getValues().map(r => String(r[0])), chosen = {};
+    for (let i = Math.max(2, top); i <= Math.min(end, t.used); i++) chosen['x' + ids[i - 1]] = true;
+    if (range.getNumRows() > 1 && Object.keys(chosen).length) rows = t.rows.filter(k => chosen['x' + k['SKU']]);
+  }
+  const labels = [], skipped = [];
+  rows.forEach(k => {
+    const p = products.find(x => key_(x['Product ID']) === key_(k['Product ID'])) || {}, code = String(k['SKU']);
+    if (!/^[ -~]{1,24}$/.test(code)) { skipped.push(code); return; }
+    const sale = Number(p['Sale price']) || 0, reg = Number(p['Price']) || 0;
+    const price = sale > 0 && sale < reg ? sale : reg;
+    for (let n = Math.max(1, Math.min(200, Number(k['Available']) || 0)); n > 0 && labels.length < 600; n--) {
+      labels.push({code: code, name: [p['Name'], k['Color'], k['Size']].filter(String).join(', '), price: price});
+    }
+  });
+  if (!labels.length) { ui.alert('No labels to print', 'Add items to the Stock tab first.', ui.ButtonSet.OK); return; }
+  if (skipped.length) ui.alert('Some labels were left out', 'A SKU needs to be 24 or fewer plain letters, numbers and dashes: ' + skipped.slice(0, 10).join(', '), ui.ButtonSet.OK);
+  const data = JSON.stringify(labels).replace(/</g, '\\u003c');
+  ui.showModalDialog(HtmlService.createHtmlOutput(LABELS.join('\n').split('/*LABELS*/').join(data)).setWidth(920).setHeight(640), 'Print barcode labels');
+}
+
+// ---------- Website API ----------
+
+function doGet(e) {
+  if (!e || !e.parameter || e.parameter.want !== 'store') {
+    return ContentService.createTextOutput('This link connects a website to its Google Sheet. Paste it into public/config.js.');
+  }
+  return reply_(() => storeData_());
+}
+
+function doPost(e) {
+  return reply_(() => {
+    if (!e || !e.postData || !e.postData.contents) throw new Error('Missing body');
+    const ask = JSON.parse(e.postData.contents);
+    if (ask.want === 'order') return placeOrder_(ask);
+    if (ask.want === 'code') return checkCode_(ask.code);
+    if (ask.want === 'photo') return getPhoto_(ask.id);
+    throw new Error('Unknown request');
+  });
+}
+
+function reply_(work) {
+  let out;
+  try { out = {result: work()}; }
+  catch (err) { console.error(err); out = {error: 'The store could not answer. Please try again.'}; }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function checkCode_(code) {
+  if (codeBusy_()) throw new Error('Too many code checks');
+  const d = findCode_(code);
+  return d ? {'Code': d['Code'], 'Kind': d['Kind'], 'Value': Number(d['Value']), 'Minimum order': Number(d['Minimum order']) || 0} : null;
+}
+
+// Adds an order to the sheet. Prices, stock and discounts come from the sheet, never from the browser.
+function placeOrder_(sent) {
+  sent = sent || {};
+  if (sent.trap) return {problem: 'Your order did not go through. Please contact the store.'};
+  const who = sent.customer || {}, want = sent.order || {}, set = settings_();
+  const c = {
+    first: cleanText_(who['First name'], 60),
+    last: cleanText_(who['Last name'], 60),
+    email: cleanText_(who['Email'], 120).toLowerCase(),
+    phone: phone_(who['Phone']),
+    venmo: cleanText_(who['Venmo name'], 60),
+    news: who['OK to email?'] === 'Yes' ? 'Yes' : 'No'
+  };
+  if (!c.first || !c.last || !c.phone || !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(c.email)) {
+    return {problem: 'Please check your name, email and phone.'};
+  }
+  const day = String(want['Pickup date'] || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < today_()) {
+    return {problem: 'Please choose a pickup day from today on.'};
+  }
+  const pay = want['Payment method'];
+  const allowVenmo = pay === 'Venmo' && set['Accept Venmo?'] === 'Yes';
+  const allowCash = pay === 'Cash' && set['Accept cash at pickup?'] === 'Yes';
+  const allowCard = pay === 'Card' && set['Accept card online?'] === 'Yes' && /^https:\/\//i.test(String(set['Card payment link'] || ''));
+  if (!(allowVenmo || allowCash || allowCard)) return {problem: 'Please choose how you will pay.'};
+
+  const time = ['Any time', 'Morning', 'Midday', 'Afternoon'].indexOf(want['Pickup time']) < 0 ? 'Any time' : want['Pickup time'];
+  const items = Array.isArray(sent.items) ? sent.items.slice(0, 50) : [];
+  if (!items.length) return {problem: 'Your cart is empty.'};
+
+  const key = /^[0-9a-f]{32}$/.test(String(sent.key)) ? 'order' + sent.key : '';
+  const cache = CacheService.getScriptCache();
+  if (key && cache.get(key)) return JSON.parse(cache.get(key));
+  if (busy_(c.email)) return {problem: 'We are getting a lot of orders. Please try again in a few minutes.'};
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return {problem: 'The store is busy. Please try again.'};
+  let id, lines, total;
+  try {
+    if (key && cache.get(key)) return JSON.parse(cache.get(key));
+    SpreadsheetApp.flush();
+    const s = storeData_(), bySku = Object.create(null);
+    for (const i of items) {
+      const sku = String(i['SKU']), qty = Number(i['Qty']);
+      if (!Number.isInteger(qty) || qty < 1) return {problem: 'Please check the amounts in your cart.'};
+      bySku[sku] = (bySku[sku] || 0) + qty;
+    }
+    lines = [];
+    for (const sku of Object.keys(bySku)) {
+      const k = s.stock.find(x => x['SKU'] === sku);
+      const p = k && s.products.find(x => x['Product ID'] === k['Product ID']);
+      if (!p || k['Available'] < bySku[sku]) {
+        const itemLabel = p ? p['Name'] : sku;
+        return {problem: itemLabel + ' just changed availability. We updated your cart.', store: s};
+      }
+      const unitPrice = p['Sale price'] && p['Sale price'] < p['Price'] ? p['Sale price'] : p['Price'];
+      lines.push({
+        sku: sku,
+        qty: bySku[sku],
+        price: unitPrice,
+        name: p['Name'] + (k['Color'] ? ', ' + k['Color'] : '') + (k['Size'] ? ', ' + k['Size'] : '')
+      });
+    }
+    if (!lines.length) return {problem: 'Your cart is empty.'};
+    const t = totals_(lines, want['Discount code'], set);
+    total = t.total;
+    if (toCents_(total) !== toCents_(Number(sent.total))) {
+      return {problem: 'A price or discount changed. Please check the new total and order again.', store: s};
+    }
+
+    const people = table_('Customers');
+    const known = people.rows.find(r => String(r['Email']).trim().toLowerCase() === c.email);
+    const person = known ? known['Customer ID'] : nextId_(people, 'Customer ID', 'C-', 1);
+    if (!known) {
+      add_(people, [{
+        'Customer ID': person,
+        'First name': cellSafe_(c.first),
+        'Last name': cellSafe_(c.last),
+        'Email': cellSafe_(c.email),
+        'Phone': cellSafe_(c.phone),
+        'Venmo name': cellSafe_(c.venmo),
+        'Date added': today_(),
+        'OK to email?': c.news
+      }]);
+    }
+    const note = [
+      cleanText_(want['Customer note'], 500),
+      known && (String(known['First name']).toLowerCase() !== c.first.toLowerCase() || String(known['Phone']).replace(/\D/g, '') !== c.phone.replace(/\D/g, ''))
+        ? 'Gave name ' + c.first + ' ' + c.last + ', phone ' + c.phone : ''
+    ].filter(String).join(' | ');
+
+    id = saveOrder_(lines, {
+      'Order date': today_(),
+      'Customer ID': person,
+      'Order status': 'New',
+      'Payment method': pay,
+      'Payment status': 'Unpaid',
+      'Pickup date': day,
+      'Pickup time': time,
+      'Customer note': cellSafe_(note)
+    }, t);
+    SpreadsheetApp.flush();
+    if (key) cache.put(key, JSON.stringify({id: id, emailed: false}), 21600);
+  } finally {
+    lock.releaseLock();
+  }
+  const done = {id: id, emailed: sendEmails_(id, lines, total, c, pay, day, time, set)};
+  if (key) cache.put(key, JSON.stringify(done), 21600);
+  return done;
+}
+
+// Integer-cent totals matching the storefront's exact calculation.
+function toCents_(n) { return Math.round((Number(n) || 0) * 100); }
+function fromCents_(c) { return Math.round(c) / 100; }
+
+function totals_(lines, code, set) {
+  const sumC = lines.reduce((n, l) => n + toCents_(l.price) * l.qty, 0);
+  const deal = code ? findCode_(code) : null;
+  const minC = deal ? toCents_(deal['Minimum order']) : 0;
+  const good = deal && sumC >= minC;
+  const offC = good
+    ? Math.min(sumC, deal['Kind'] === 'Percent' ? Math.round(sumC * Number(deal['Value']) / 100) : toCents_(deal['Value']))
+    : 0;
+  const taxC = Math.round((sumC - offC) * (Number(set['Sales tax rate']) || 0));
+  return {
+    code: good ? deal['Code'] : '',
+    off: fromCents_(offC),
+    tax: fromCents_(taxC),
+    total: fromCents_(sumC - offC + taxC)
+  };
+}
+
+// Writes Orders first so Order Items can never be orphaned without a parent order.
+function saveOrder_(lines, row, t) {
+  const orders = table_('Orders'), id = nextId_(orders, 'Order ID', 'O-', 1001);
+  const orderRowNum = orders.used + 1;
+  add_(orders, [Object.assign({'Order ID': id, 'Discount code': t.code, 'Discount': t.off || '', 'Sales tax': t.tax || ''}, row)]);
+  try {
+    add_(table_('Order Items'), lines.map(l => ({'Order ID': id, 'SKU': l.sku, 'Qty': l.qty, 'Price each': l.price})));
+  } catch (err) {
+    // Roll back Order ID cell so the parent order does not remain empty
+    orders.sheet.getRange(orderRowNum, 1).setValue('');
+    throw err;
+  }
+  return id;
+}
+
+function getPhoto_(id) {
+  const files = photoFiles_();
+  if (!Object.keys(files).some(n => files[n] === id)) return null;
+  const blob = DriveApp.getFileById(id).getBlob();
+  if (blob.getBytes().length > 6000000 || !/^image\/(jpeg|png|webp|gif)$/.test(blob.getContentType())) return null;
+  return 'data:' + blob.getContentType() + ';base64,' + Utilities.base64Encode(blob.getBytes());
+}
+
+// ---------- Reading the sheet ----------
+
+function book_() { return SpreadsheetApp.getActiveSpreadsheet(); }
+function key_(v) { return String(v == null ? '' : v).trim().toLowerCase(); }
+function today_() { return Utilities.formatDate(new Date(), book_().getSpreadsheetTimeZone(), 'yyyy-MM-dd'); }
+
+function table_(name) {
+  const sheet = book_().getSheetByName(name), all = sheet.getDataRange().getValues(), heads = all[0].map(String);
+  let used = 1;
+  const rows = [];
+  all.forEach((r, i) => {
+    if (!i || r[0] === '') return;
+    used = i + 1;
+    const o = {};
+    heads.forEach((h, c) => o[h] = r[c]);
+    rows.push(o);
+  });
+  return {sheet: sheet, heads: heads, rows: rows, used: used};
+}
+
+function settings_() {
+  const out = {};
+  book_().getSheetByName('Settings').getDataRange().getValues().forEach(r => { if (r[0]) out[r[0]] = r[1]; });
+  return out;
+}
+
+function setSetting_(name, value) {
+  const sheet = book_().getSheetByName('Settings'), i = sheet.getDataRange().getValues().findIndex(r => r[0] === name);
+  if (i < 0) sheet.appendRow([name, value]); else sheet.getRange(i + 1, 2).setValue(value);
+}
+
+function pick_(row, names) {
+  const o = {}, zone = book_().getSpreadsheetTimeZone();
+  names.forEach(n => {
+    const v = row[n];
+    o[n] = v instanceof Date ? Utilities.formatDate(v, zone, 'yyyy-MM-dd') : v === undefined ? '' : v;
+  });
+  return o;
+}
+
+function storeData_(freshPhotos) {
+  const set = pick_(settings_(), PUBLIC_SETTINGS);
+  const products = table_('Products').rows
+    .filter(r => r['Show on site?'] === 'Yes')
+    .map(r => pick_(r, PUBLIC_PRODUCT));
+  const shown = {};
+  products.forEach(p => {
+    p['Product ID'] = String(p['Product ID']).trim();
+    p['Price'] = Number(p['Price']) || 0;
+    const sale = Number(p['Sale price']) || 0;
+    p['Sale price'] = sale > 0 && sale < p['Price'] ? sale : '';
+    shown[p['Product ID']] = true;
+  });
+  const stock = table_('Stock').rows.map(r => pick_(r, PUBLIC_STOCK)), exact = {};
+  products.forEach(p => { exact[key_(p['Product ID'])] = p['Product ID']; });
+  stock.forEach(k => {
+    ['SKU', 'Product ID', 'Size', 'Color'].forEach(n => k[n] = String(k[n]).trim());
+    k['Product ID'] = exact[key_(k['Product ID'])] || k['Product ID'];
+    k['Available'] = Math.max(0, Number(k['Available']) || 0);
+  });
+  const out = {
+    today: today_(),
+    settings: set,
+    products: products,
+    stock: stock.filter(k => shown[k['Product ID']]),
+    categories: table_('Categories').rows.map(r => pick_(r, PUBLIC_CATEGORY))
+  };
+  addPhotos_(out, freshPhotos);
+  return out;
+}
+
+// Parses both native Google Sheets Date cells and plain-text date strings (YYYY-MM-DD or MM/DD/YYYY).
+function parseDay_(v, zone) {
+  if (!v) return '';
+  if (v instanceof Date) return Utilities.formatDate(v, zone, 'yyyy-MM-dd');
+  const s = String(v).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) return m[3] + '-' + m[1].padStart(2, '0') + '-' + m[2].padStart(2, '0');
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? '' : Utilities.formatDate(d, zone, 'yyyy-MM-dd');
+}
+
+function findCode_(code) {
+  const now = today_(), zone = book_().getSpreadsheetTimeZone();
+  code = String(code || '').trim().toLowerCase();
+  if (!code) return null;
+  return table_('Discounts').rows.find(d => {
+    const starts = parseDay_(d['Starts'], zone);
+    const ends = parseDay_(d['Ends'], zone);
+    return String(d['Code']).trim().toLowerCase() === code &&
+      d['Active?'] === 'Yes' &&
+      Number(d['Value']) > 0 &&
+      (!starts || starts <= now) &&
+      (!ends || ends >= now);
+  }) || null;
+}
+
+// ---------- Photos ----------
+
+function photoFiles_(fresh) {
+  const cache = CacheService.getScriptCache(), folderId = folderId_();
+  if (!folderId) return {};
+  const saved = !fresh && cache.get('photos' + folderId);
+  if (saved) return JSON.parse(saved);
+  const out = {};
+  try {
+    const files = DriveApp.getFolderById(folderId).getFiles();
+    while (files.hasNext()) {
+      const f = files.next();
+      if (/^image\//.test(f.getMimeType())) {
+        out[f.getName().replace(/\.[a-z0-9]+$/i, '').trim().toLowerCase()] = f.getId();
+      }
+    }
+    cache.put('photos' + folderId, JSON.stringify(out), 300);
+  } catch (err) { console.warn('Photos: ' + err); }
+  return out;
+}
+
+function addPhotos_(s, fresh) {
+  const files = photoFiles_(fresh), names = Object.keys(files).sort();
+  const link = (n, w) => 'https://drive.google.com/thumbnail?id=' + files[n] + '&sz=w' + w;
+  if (!names.length) return;
+  if (!s.settings['Logo link'] && files.logo) s.settings['Logo link'] = link('logo', 600);
+  if (!s.settings['Banner photo link'] && files.banner) s.settings['Banner photo link'] = link('banner', 1600);
+  s.categories.forEach(c => {
+    const n = String(c['Category']).toLowerCase();
+    if (!c['Tile photo'] && files[n]) c['Tile photo'] = link(n, 800);
+  });
+  const ids = s.products.map(p => p['Product ID'].toLowerCase()).sort((a, b) => b.length - a.length), mine = {};
+  names.forEach(n => {
+    const id = ids.find(i => n === i || (n.indexOf(i) === 0 && /[\s_-]/.test(n.charAt(i.length))));
+    if (id) (mine[id] = mine[id] || []).push({name: n, rest: n.slice(id.length).replace(/^[\s_-]+/, '')});
+  });
+  s.products.forEach(p => {
+    const list = mine[p['Product ID'].toLowerCase()] || [], rows = s.stock.filter(k => k['Product ID'] === p['Product ID']), plain = [];
+    list.forEach(f => {
+      const same = rows.filter(k => k['Color'] && k['Color'].toLowerCase() === f.rest);
+      if (same.length) same.forEach(k => { if (!k['Color photo']) k['Color photo'] = link(f.name, 1200); });
+      else plain.push(f);
+    });
+    plain.sort((a, b) => (parseInt(a.rest, 10) || (a.rest ? 99 : 0)) - (parseInt(b.rest, 10) || (b.rest ? 99 : 0)));
+    [1, 2, 3, 4].forEach(i => { if (!p['Photo ' + i] && plain.length) p['Photo ' + i] = link(plain.shift().name, 1200); });
+  });
+}
+
+// ---------- Writing to the sheet ----------
+
+function cleanText_(v, max) {
+  return String(v == null ? '' : v).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max);
+}
+
+// Prefixes spreadsheet formula triggers (=, +, -, @) with a literal apostrophe so user text stays intact and safe.
+function cellSafe_(v) {
+  const s = String(v == null ? '' : v);
+  return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+}
+
+function phone_(v) {
+  return cleanText_(String(v == null ? '' : v).trim().replace(/[^\d+()\s.x-]/gi, ''), 30);
+}
+
+function nextId_(t, column, prefix, first) {
+  const top = t.rows.reduce((n, r) => {
+    const m = String(r[column]).match(/(\d+)$/);
+    return m ? Math.max(n, Number(m[1])) : n;
+  }, first - 1);
+  return prefix + String(top + 1).padStart(3, '0');
+}
+
+// Batched row append: preserves all grey calculated columns in 2 API calls instead of N*M calls.
+function add_(t, rows) {
+  if (!rows.length) return;
+  const width = t.heads.length, startRow = t.used + 1, endRow = startRow + rows.length - 1;
+  if (endRow > t.sheet.getMaxRows()) {
+    t.sheet.insertRowsAfter(t.sheet.getMaxRows(), Math.max(50, endRow - t.sheet.getMaxRows()));
+  }
+  const range = t.sheet.getRange(startRow, 1, rows.length, width);
+  // If extending past pre-filled formula rows, copy formulas from the row above first.
+  if (startRow > 2) {
+    const aboveF = t.sheet.getRange(startRow - 1, 1, 1, width).getFormulas()[0];
+    const targetF = range.getFormulas();
+    const needsFormulaCopy = targetF.some(r => aboveF.some((f, c) => f && !r[c]));
+    if (needsFormulaCopy) {
+      t.sheet.getRange(startRow - 1, 1, 1, width).copyTo(range, SpreadsheetApp.CopyPasteType.PASTE_FORMULA, false);
+    }
+  }
+  const existingVals = range.getValues();
+  const existingFormulas = range.getFormulas();
+  const out = rows.map((row, r) => t.heads.map((h, c) => {
+    if (existingFormulas[r][c]) return existingFormulas[r][c];
+    return row[h] !== undefined && row[h] !== '' ? row[h] : existingVals[r][c];
+  }));
+  range.setValues(out);
+  t.used = endRow;
+}
+
+// ---------- Limits and email ----------
+
+function busy_(email) {
+  const cache = CacheService.getScriptCache(), hour = Math.floor(Date.now() / 3600000);
+  return [['n' + hour, 40], ['e' + hour + email, 10]].some(([key, max]) => {
+    const n = Number(cache.get(key)) || 0;
+    cache.put(key, String(n + 1), 3600);
+    return n >= max;
+  });
+}
+
+function codeBusy_() {
+  const cache = CacheService.getScriptCache(), hour = Math.floor(Date.now() / 3600000), key = 'code' + hour;
+  const n = Number(cache.get(key)) || 0;
+  cache.put(key, String(n + 1), 3600);
+  return n >= 120;
+}
+
+function sendEmails_(id, lines, total, c, pay, day, time, set) {
+  const money = n => '$' + n.toFixed(2), name = set['Store name'];
+  const list = lines.map(l => l.qty + ' x ' + l.name + '  ' + money(fromCents_(toCents_(l.price) * l.qty))).join('\n');
+  const owner = String(set['Contact email'] || '').trim() || Session.getEffectiveUser().getEmail();
+  try {
+    MailApp.sendEmail({
+      to: owner, replyTo: c.email, name: name,
+      subject: 'New order ' + id + ', ' + money(total),
+      body: c.first + ' ' + c.last + ' placed an order.\n\n' + list + '\n\nTotal: ' + money(total) +
+        '\nPaying by: ' + pay + '\nPickup: ' + day + ', ' + time + '\nPhone: ' + c.phone + '\nEmail: ' + c.email +
+        '\n\nOpen your sheet: ' + book_().getUrl()
+    });
+  } catch (err) { console.warn('Owner email: ' + err); }
+  try {
+    const payLine = pay === 'Venmo'
+      ? 'Please send ' + money(total) + (set['Venmo name'] ? ' to ' + set['Venmo name'] : '') + ' on Venmo and put ' + id + ' in the note.'
+      : pay === 'Card'
+        ? 'Complete card payment of ' + money(total) + ' here: ' + set['Card payment link'] + ' (include ' + id + ' if prompted).'
+        : 'Please bring ' + money(total) + ' in cash.';
+    MailApp.sendEmail({
+      to: c.email, replyTo: owner, name: name,
+      subject: 'Your order ' + id + ' from ' + name,
+      body: 'Hi ' + c.first + ',\n\nThanks for your order. We are holding these for you:\n\n' + list +
+        '\n\nTotal: ' + money(total) + '\n' + payLine + '\n\nPickup\n' +
+        [set['Pickup address'], set['Pickup hours']].filter(String).map(x => x + '\n').join('') +
+        'You asked for ' + day + ', ' + time.toLowerCase() + '. We will confirm the time with you.\n' +
+        (set['Pickup instructions'] || '') + '\n\n' + name
+    });
+    return true;
+  } catch (err) { console.warn('Customer email: ' + err); return false; }
+}
+
+// ---------- Scan panel and label page ----------
+const SCANNER = [
+"<base target=\"_blank\">",
+"<style>",
+"*{box-sizing:border-box}body{font:14px/1.45 Arial,sans-serif;margin:0;padding:14px;color:#1f2937}",
+"h2{font-size:15px;margin:16px 0 6px}label{display:block;font-weight:bold;margin:10px 0 4px}",
+"select,input{width:100%;min-height:38px;padding:6px 9px;font-size:15px;border:1px solid #6b7280;border-radius:5px;background:#fff}",
+"#scan{font-size:18px;border:2px solid #111827}button{min-height:38px;padding:6px 12px;border:1px solid #111827;border-radius:5px;background:#fff;font-weight:bold;cursor:pointer}",
+"button.go{background:#111827;color:#fff;width:100%;margin-top:12px}button:disabled{opacity:.5}",
+":focus-visible{outline:3px solid #d29a3a;outline-offset:1px}",
+"#msg{margin:10px 0;padding:9px;border-radius:5px;background:#eef2f7;min-height:38px}#msg.bad{background:#fde2de;color:#8a1c0f}#msg.good{background:#dcf3e4;color:#14532d}",
+".row{display:grid;grid-template-columns:1fr auto;gap:8px;border-bottom:1px solid #d1d5db;padding:8px 0}.row small{color:#4b5563;display:block}",
+".n{display:flex;align-items:center;gap:4px}.n button{min-width:32px;min-height:32px;padding:0}.pick{display:block;width:100%;text-align:left;margin:6px 0;font-weight:normal}[hidden]{display:none!important}",
+"</style>",
+"<label for=\"mode\">What are you doing?</label>",
+"<select id=\"mode\"><option value=\"look\">Look up an item</option><option value=\"receive\">Receive stock</option><option value=\"count\">Count stock</option><option value=\"sell\">Sell in person</option></select>",
+"<label for=\"scan\">Scan or type a barcode</label>",
+"<input id=\"scan\" autocomplete=\"off\" spellcheck=\"false\">",
+"<div id=\"msg\" role=\"status\">Ready to scan.</div>",
+"<div id=\"list\"></div>",
+"<div id=\"payBox\" hidden><label for=\"pay\">Paid with</label><select id=\"pay\"><option>Cash</option><option>Venmo</option></select><label for=\"code\">Discount code (optional)</label><input id=\"code\" autocomplete=\"off\"></div>",
+"<button class=\"go\" id=\"go\" hidden></button>",
+"<script>",
+"{",
+" const TOKEN = '/*TOKEN*/', $ = id => document.getElementById(id), esc = v => String(v ?? '').replace(/[&<>\"']/g, c => '&#' + c.charCodeAt(0) + ';'), money = n => '$' + Number(n).toFixed(2);",
+" const call = (name, ...a) => new Promise((ok, bad) => google.script.run.withSuccessHandler(ok).withFailureHandler(bad)[name](TOKEN, ...a));",
+" const GO = {receive: 'Add to stock', count: 'Save this count', sell: 'Complete the sale'};",
+" let list = [], waiting = Promise.resolve(), busy = false;",
+" const say = (t, kind = '') => { $('msg').textContent = t; $('msg').className = kind; };",
+" const label = i => [i.name, i.color, i.size].filter(Boolean).join(', ');",
+" function draw() {",
+"  const m = $('mode').value;",
+"  $('list').innerHTML = m === 'look' ? '' : list.map((i, k) => `<div class=\"row\"><div>${esc(label(i))}<small>${esc(i.sku)}${m === 'sell' ? ', ' + money(i.price) + ' each' : ''}</small></div><div class=\"n\"><button data-k=\"${k}\" data-d=\"-1\" aria-label=\"One less\">&minus;</button><b>${i.qty}</b><button data-k=\"${k}\" data-d=\"1\" aria-label=\"One more\">+</button></div></div>`).join('') + (m === 'sell' && list.length ? `<h2>Items: ${money(list.reduce((n, i) => n + i.qty * i.price, 0))}</h2>` : '');",
+"  $('payBox').hidden = m !== 'sell' || !list.length; $('go').hidden = m === 'look' || !list.length; $('go').textContent = GO[m] || ''; $('go').disabled = busy;",
+" }",
+" function add(i) {",
+"  const m = $('mode').value;",
+"  if (m === 'look') { $('list').innerHTML = `<h2>${esc(label(i))}</h2><div class=\"row\"><span>Price</span><b>${money(i.price)}</b></div><div class=\"row\"><span>Available to sell</span><b>${i.available}</b></div><div class=\"row\"><span>Should be on the shelf</span><b>${i.shelf}</b></div><div class=\"row\"><span>Location</span><b>${esc(i.location || 'Not set')}</b></div><div class=\"row\"><span>SKU</span><b>${esc(i.sku)}</b></div>`; return say('Found it.', 'good'); }",
+"  const old = list.find(x => x.sku === i.sku), q = (old ? old.qty : 0) + 1;",
+"  if (m === 'sell' && q > i.available) return say(`Only ${i.available} available: ${label(i)}`, 'bad');",
+"  old ? old.qty = q : list.unshift({...i, qty: 1}); draw(); say(`${label(i)}: ${q}`, 'good');",
+" }",
+" const read = code => waiting = waiting.then(async () => {",
+"  const known = list.find(i => i.codes.includes(code.toLowerCase())); if (known) return add(known);",
+"  try {",
+"   const found = await call('staffFind', code);",
+"   if (!found.length) say(`No item has the barcode ${code}. Add it to the Barcode column on the Stock tab.`, 'bad');",
+"   else if (found.length === 1) add(found[0]);",
+"   else { say('More than one item has this barcode. Which one is it?'); draw(); const box = document.createElement('div'); found.forEach(i => { const b = document.createElement('button'); b.className = 'pick'; b.textContent = `${label(i)} (${i.sku})`; b.onclick = () => { box.remove(); add({...i, codes: [i.sku.toLowerCase()]}); $('scan').focus(); }; box.append(b); }); $('list').prepend(box); }",
+"  } catch (e) { say(e.message || 'Something went wrong. Please scan again.', 'bad'); }",
+" });",
+" $('scan').addEventListener('keydown', e => { if (e.key !== 'Enter' && e.key !== 'Tab') return; const c = $('scan').value.trim(); if (!c) return; e.preventDefault(); $('scan').value = ''; read(c); });",
+" $('mode').onchange = () => { list = []; draw(); say('Ready to scan.'); $('scan').focus(); };",
+" $('list').onclick = e => { const b = e.target.closest('[data-k]'); if (!b) return; const i = list[b.dataset.k], q = i.qty + Number(b.dataset.d); if ($('mode').value === 'sell' && q > i.available) return say(`Only ${i.available} available: ${label(i)}`, 'bad'); i.qty = q; if (q < 1) list = list.filter(x => x !== i); draw(); $('scan').focus(); };",
+" $('go').onclick = async () => {",
+"  if (busy) return; busy = true; draw(); say('Saving...');",
+"  const m = $('mode').value, items = list.map(i => ({sku: i.sku, qty: i.qty}));",
+"  try { const r = m === 'sell' ? await call('staffSell', items, $('pay').value, $('code').value) : await call(m === 'receive' ? 'staffReceive' : 'staffCount', items); if (r.problem) say(r.problem, 'bad'); else { list = []; $('code').value = ''; say(r.done, 'good'); } }",
+"  catch (e) { say(e.message || 'That did not save. Please check the sheet before you try again.', 'bad'); }",
+"  busy = false; draw(); $('scan').focus();",
+" };",
+" $('mode').disabled = false; $('scan').focus();",
+"}",
+"</script>",
+""
+];
+const LABELS = [
+"<style>",
+"*{box-sizing:border-box}body{font:14px Arial,sans-serif;margin:0;color:#000}.bar{display:flex;gap:12px;align-items:end;padding:12px;background:#eef2f7;flex-wrap:wrap}",
+"select,input,button{min-height:38px;padding:6px 10px;font-size:14px}button{background:#111827;color:#fff;border:0;border-radius:5px;font-weight:bold}label{display:grid;gap:3px;font-weight:bold}",
+".sheet{display:grid}.lab{overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;break-inside:avoid}",
+".lab b{font-size:8.5pt;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.lab span{font-size:8pt}.lab svg{display:block;height:.42in;margin:.03in 0}",
+".avery .sheet{grid-template-columns:repeat(3,2.625in);column-gap:.125in;grid-auto-rows:1in;padding:0}.avery .lab{padding:.04in .06in}",
+".roll .lab{width:2.25in;height:1.25in;padding:.05in;break-after:page}",
+"@media screen{.sheet{padding:12px!important}.lab{outline:1px dashed #9ca3af}}",
+"@media print{.bar{display:none}}",
+"</style><style id=\"page\"></style>",
+"<div class=\"bar\"><label for=\"size\">Label size<select id=\"size\"><option value=\"avery\">Sheet of 30, 2 5/8 x 1 in (Avery 5160)</option><option value=\"roll\">Label printer, 2 1/4 x 1 1/4 in</option></select></label><label for=\"skip\">Labels already used on the sheet<input id=\"skip\" type=\"number\" min=\"0\" max=\"29\" value=\"0\"></label><button id=\"print\">Print</button><div id=\"count\" role=\"status\"></div></div>",
+"<div class=\"sheet\" id=\"sheet\"></div>",
+"<script>",
+"{",
+" const ITEMS = /*LABELS*/, $ = id => document.getElementById(id), esc = v => String(v ?? '').replace(/[&<>\"']/g, c => '&#' + c.charCodeAt(0) + ';');",
+" const WIDTHS = '212222222122222221121223121322131222122213122312132212221213221312231212112232122132122231113222123122123221223211221132221231213212223112312131311222321122321221312212322112322211212123212321232121111323131123131321112313132113132311211313231113231311112133112331132131113123113321133121313121211331231131213113213311213131311123311321331121312113312311332111314111221411431111111224111422121124121421141122141221112214112412122114122411142112142211241211221114413111241112134111111242121142121241114212124112124211411212421112421211212141214121412121111143111341131141114113114311411113411311113141114131311141411131211412211214211232'.match(/.{6}/g);",
+" const bars = text => {",
+"  const v = [104, ...[...text].map(c => c.charCodeAt(0) - 32)]; v.push(v.reduce((n, x, i) => n + x * (i || 1), 0) % 103);",
+"  let x = 10, d = ''; const seq = v.map(n => WIDTHS[n]).join('') + '2331112';",
+"  [...seq].forEach((w, i) => { if (i % 2 === 0) d += `M${x} 0h${w}v40h-${w}z`; x += Number(w); });",
+"  return `<svg viewBox=\"0 0 ${x + 10} 40\" preserveAspectRatio=\"none\" style=\"width:min(100%,${((x + 10) * .0125).toFixed(3)}in)\" shape-rendering=\"crispEdges\"><path d=\"${d}\"/></svg>`;",
+" };",
+" function draw() {",
+"  const roll = $('size').value === 'roll', skip = roll ? 0 : Math.max(0, Math.min(29, Number($('skip').value) || 0));",
+"  document.body.className = $('size').value; $('skip').parentNode.hidden = roll;",
+"  $('page').textContent = roll ? '@page{size:2.25in 1.25in;margin:0}' : '@page{size:letter;margin:.5in .1875in 0}';",
+"  $('sheet').innerHTML = '<div></div>'.repeat(skip) + ITEMS.map(i => `<div class=\"lab\"><b>${esc(i.name)}</b>${bars(i.code)}<span>${esc(i.code)}${i.price ? '&nbsp;&nbsp;$' + Number(i.price).toFixed(2) : ''}</span></div>`).join('');",
+"  $('count').textContent = ITEMS.length + (ITEMS.length === 1 ? ' label' : ' labels');",
+" }",
+" $('size').onchange = $('skip').oninput = draw; $('print').onclick = () => window.print(); draw();",
+"}",
+"</script>",
+""
+];
