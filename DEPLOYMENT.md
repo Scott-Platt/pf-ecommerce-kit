@@ -1,6 +1,6 @@
 # Cloudflare Workers Sandbox & Live Store Deployment Guide
 
-This guide walks through publishing **`pf-store-kit`** as a live Cloudflare Workers sandbox in ~2 minutes (automatic deploys on every GitHub push), and later connecting a live Google Sheet for any client store.
+This guide walks through publishing **`pf-ecommerce-kit`** as a live Cloudflare Workers sandbox in ~2 minutes (automatic deploys on every GitHub push), and later connecting a live Google Sheet for any client store.
 
 ---
 
@@ -10,15 +10,15 @@ Because `wrangler.jsonc` points strictly to `./public`, only the static storefro
 
 1. Sign in to the [Cloudflare Dashboard](https://dash.cloudflare.com/).
 2. Go to **Workers & Pages** → **Create** → **Import a repository** (GitHub).
-3. Select **`Scott-Platt/pf-store-kit`**.
+3. Select **`Scott-Platt/pf-ecommerce-kit`**.
 4. Configure build & deploy settings:
-   - **Project / Worker name:** `pf-store-kit` *(must match `"name"` in `wrangler.jsonc`)*
+   - **Project / Worker name:** `pf-ecommerce-kit` *(must match `"name"` in `wrangler.jsonc`)*
    - **Production branch:** `main`
    - **Build command:** *(leave blank — pure static assets, no build step needed)*
    - **Deploy command:** `npx wrangler deploy`
 5. Click **Save and Deploy**.
 
-Cloudflare gives you a live sandbox URL (`https://pf-store-kit.<your-subdomain>.workers.dev`) immediately. Every push to `main` redeploys automatically!
+Cloudflare gives you a live sandbox URL (`https://pf-ecommerce-kit.<your-subdomain>.workers.dev`) immediately. Every push to `main` redeploys automatically!
 
 ### Running Your Sandbox Through Its Paces
 Once live, try these tests right from the **Interactive Sandbox Bar** at the top of the site:
